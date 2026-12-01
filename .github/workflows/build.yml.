@@ -1,0 +1,161 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Create project files
+        run: |
+          mkdir -p "$(dirname 'Uroki10A/app/build.gradle.kts')"
+          cat > 'Uroki10A/app/build.gradle.kts' <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "kz.uroki10a"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "kz.uroki10a"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_FILE
+          mkdir -p "$(dirname 'Uroki10A/app/src/main/AndroidManifest.xml')"
+          cat > 'Uroki10A/app/src/main/AndroidManifest.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <receiver android:name=".LessonWidget" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                      </intent-filter>
+                      <meta-data android:name="android.appwidget.provider"
+                          android:resource="@xml/lesson_widget_info" />
+                  </receiver>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p "$(dirname 'Uroki10A/app/src/main/java/kz/uroki10a/LessonWidget.kt')"
+          cat > 'Uroki10A/app/src/main/java/kz/uroki10a/LessonWidget.kt' <<'EOF_FILE'
+          package kz.uroki10a
+
+          import android.app.AlarmManager
+          import android.app.PendingIntent
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProvider
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.os.SystemClock
+          import android.view.View
+          import android.widget.RemoteViews
+          import java.time.Duration
+          import java.time.LocalDateTime
+          import java.time.ZoneId
+
+          class LessonWidget : AppWidgetProvider() {
+
+              override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) = updateAll(ctx)
+
+              override fun onReceive(ctx: Context, intent: Intent) {
+                  super.onReceive(ctx, intent)
+                  if (intent.action == ACTION_TICK) updateAll(ctx)
+              }
+
+              companion object {
+                  const val ACTION_TICK = "kz.uroki10a.TICK"
+
+                  fun updateAll(ctx: Context) {
+                      val mgr = AppWidgetManager.getInstance(ctx)
+                      val ids = mgr.getAppWidgetIds(ComponentName(ctx, LessonWidget::class.java))
+                      if (ids.isEmpty()) return
+                      val now = LocalDateTime.now()
+                      val all = Schedule.build(now)
+                      val cur = all.firstOrNull { !it.start.isAfter(now) && now.isBefore(it.end) }
+                      val nxt = all.firstOrNull { it.start.isAfter(now) }
+                      val rv = views(ctx, now, all, cur, nxt)
+                      for (id in ids) mgr.updateAppWidget(id, rv)
+                      scheduleTick(ctx, listOfNotNull(cur?.end, nxt?.start).minOrNull())
+                  }
+
+                  // Следующее обновление — ровно в начало или конец урока
+                  private fun scheduleTick(ctx: Context, at: LocalDateTime?) {
+                      if (at == null) return
+                      val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                      val pi = PendingIntent.getBroadcast(
+                          ctx, 1, Intent(ctx, LessonWidget::class.java).setAction(ACTION_TICK),
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      )
+                      val ms = at.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli() + 1000
+                      am.setAndAllowWhileIdle(AlarmManager.RTC, ms, pi)
+                  }
+
+                  private fun views(
+                      ctx: Context, now: LocalDateTime, all: List<Lesson>,
+                      cur: Lesson?, nxt: Lesson?
+                  ): RemoteViews {
+                      val rv = RemoteViews(ctx.packageName, R.layout.widget_lesson)
+                      rv.setOnClickPendingIntent(
+                          R.id.root,
+                          PendingIntent.getActivity(
+                              ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                          )
+                      )
+                      val l = cur ?: nxt
+                      if (l == null) {
+                          rv.setInt(R.id.bg, "setColorFilter", 0xFF334155.toInt())
+                          rv.setTextViewText(R.id.status, "")
+                          rv.setTextViewText(R.id.title, "Уроков больше нет 🎉")
+                          rv.setTextViewText(R.id.time, "")
+                          rv.setTextViewText(R.id.later, "")
+                          rv.setViewVisibility(R.id.chrono, View.GONE)
+                          return rv
+                      }
+                      rv.setInt(R.id.bg, "setColorFilter", Schedule.color(l.name))
+                      rv.setTextViewText(
+                          R.id.status, when {
+                              cur != null -> "Идёт урок · до конца"
+                              l.offset == 1 -> "Следующий урок · завтра"
+                              l.offset > 1 -> "Следующий урок · " + Schedule.dayWhen[l.dow - 1]
+                              all.any { it.offset == 0 && !it.end.isAfter(now) } -> "Перемена · следующий урок через"
+                              else -> "Первый урок через"
+                          }
+                      )
+                      rv.setTextViewText(R.id.title, Schedule.emoji(l.name) + " " + l.name)
+                      val room = Schedule.room(ctx, l.dow, l.num)
+                      rv.setTextViewText(
+                          R.id.time,
+                          Schedule.fmt(l.start.toLocalTime()) + " – " + Schedule.fmt(l.end.toLocalTime()) +
+                              (if (room.isNotEmpty()) " · каб. $room" else "")
+                      )
+                      val target = if (cur != null) cur.end else l.start
+                      val ms = Duration.between(now, target).toMillis()
+                      rv.setViewVisibility(R.id.chrono, View.VISIBLE)
+                      rv.setChronometerCountDown(R.id.chrono, true)
+                      rv.setChronometer(R.id.chrono, SystemClock.elapsedRealtime() + ms, null, true)
